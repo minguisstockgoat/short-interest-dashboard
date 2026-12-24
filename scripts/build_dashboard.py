@@ -162,6 +162,47 @@ def main() -> None:
         base["est_ratio_list"] = base["bal_est"] / ls * 100
         base["est_ratio_float"] = base["bal_est"] / fs * 100
 
+    # ---- 섹터 · 수익률 · 공매도 거래비중 · 스퀴즈 압력 (2026-12-24 추가) ---------
+    for col in ("krx_ind", "wics"):
+        if col in flt:
+            base[col] = flt.set_index("code")[col]
+    pw = prices.pivot(index="date", columns="code", values="close").sort_index()
+    for n in (1, 5, 20, 60):
+        if len(pw) > n:
+            base[f"ret{n}"] = (pw.iloc[-1] / pw.iloc[-1 - n] - 1) * 100
+    # 변동성 대비 5일 움직임: 평소에 10%씩 노는 바이오와 1%씩 노는 은행주를 같은
+    # 잣대로 '급등락'이라 부르지 않으려고 60일 일간 변동성으로 나눈다.
+    dret = pw.pct_change().iloc[-61:-5]
+    base["move_z"] = (base["ret5"] / 100) / (dret.std() * np.sqrt(5))
+    if has_short and {"short_vol", "acc_trdvol"} <= set(panel.columns):
+        sv = panel.dropna(subset=["short_vol", "acc_trdvol"])
+        sv = sv[sv["acc_trdvol"] > 0].assign(svr=lambda d: d["short_vol"] / d["acc_trdvol"])
+        svw = sv.pivot(index="date", columns="code", values="svr").sort_index()
+        if len(svw) >= 5:
+            base["svr1"] = svw.iloc[-1] * 100
+            base["svr5"] = svw.iloc[-5:].mean() * 100
+            # '평소 대비 몇 배' — 직전 60일 중앙값 기준
+            base["svr_x"] = svw.iloc[-5:].mean() / svw.iloc[-65:-5].median()
+    if "ratio_float" in base:
+        pr = lambda s: s.rank(pct=True)
+        base["squeeze"] = (0.4 * pr(base["ratio_float"]) + 0.3 * pr(base["dtc"])
+                           + 0.3 * pr(base["ret5"])) * 100
+    base["is_bio"] = base.get("wics") == "건강관리" if "wics" in base else False
+    # 급등락은 시장(유니버스 중앙값) 대비로 본다 — 장 전체가 20일 +12% 오른 구간에
+    # 절대수익률로 자르면 유니버스의 20%가 '급등'으로 잡혀 의미가 없어진다.
+    ex5 = base["ret5"] - base["ret5"].median()
+    ex20 = base["ret20"] - base["ret20"].median()
+    base["is_mover"] = ((ex5.abs() >= 15) | (ex20.abs() >= 40)
+                        | (base["move_z"].abs() >= 3))
+    base["mover_dir"] = np.sign(np.where(ex5.abs() >= 15, ex5,
+                                np.where(base["move_z"].abs() >= 3, base["move_z"], ex20)))
+    if "squeeze" in base:
+        import radar_alert
+        base["is_radar"] = base.index.isin(radar_alert.radar(base).index)
+
+    # 표 안 스파크라인 옆에 주가도 같은 60일로 싣는다 (레이더 카드용)
+    px60 = pw.iloc[-SPARK_DAYS:]
+
     base = base.reset_index()
     sort_col = "ratio_list" if "ratio_list" in base else "mktcap"
     base = base.sort_values(sort_col, ascending=False)
@@ -188,6 +229,17 @@ def main() -> None:
             "alpha": _r(r.get("alpha"), 4), "beta": _r(r.get("beta"), 4),
             "r2": _r(r.get("r2"), 3), "nObs": _f(r.get("n_obs")),
             "coefSource": r.get("source") if isinstance(r.get("source"), str) else None,
+            "wics": r.get("wics") if isinstance(r.get("wics"), str) else None,
+            "krxInd": r.get("krx_ind") if isinstance(r.get("krx_ind"), str) else None,
+            "ret1": _r(r.get("ret1"), 2), "ret5": _r(r.get("ret5"), 2),
+            "ret20": _r(r.get("ret20"), 2), "ret60": _r(r.get("ret60"), 2),
+            "moveZ": _r(r.get("move_z"), 2),
+            "svr1": _r(r.get("svr1"), 2), "svr5": _r(r.get("svr5"), 2),
+            "svrX": _r(r.get("svr_x"), 2),
+            "squeeze": _r(r.get("squeeze"), 1),
+            "bio": bool(r.get("is_bio")), "mover": bool(r.get("is_mover")),
+            "moverDir": int(r["mover_dir"]) if r.get("is_mover") and _f(r.get("mover_dir")) else 0,
+            "radar": bool(r.get("is_radar")),
         })
 
     # ---- 시계열 --------------------------------------------------------------
@@ -215,6 +267,9 @@ def main() -> None:
             rec["ratioFloat"] = [_r(v / fs_v * 100) if _f(v) is not None and fs_v else None
                                  for v in merged["bal_qty"]]
             rec["shortVol"] = [_f(v) for v in merged["short_vol"]]
+            if "acc_trdvol" in merged:
+                rec["svr"] = [_r(sv / tv * 100, 2) if _f(sv) is not None and _f(tv) else None
+                              for sv, tv in zip(merged["short_vol"], merged["acc_trdvol"])]
             rec["loanQty"] = [_f(v) for v in merged["loan_qty"]]
 
             # 미공시 구간 추정선. 확정선의 마지막 점을 시작점으로 함께 담아
@@ -278,6 +333,9 @@ def main() -> None:
         t = _trim(r)
         if t:
             spark[c] = t
+    for c in base["code"]:
+        if c in px60:
+            spark.setdefault(c, {})["px"] = [_r(v, 0) for v in px60[c]]
 
     # 시계열의 dates 는 종목마다 담으면 그것만 1.2MB다. 모두 공통 배열의
     # 뒷부분이므로(신규상장은 짧게 시작한다) 한 벌만 담고 화면에서 값 배열
@@ -327,6 +385,17 @@ def main() -> None:
             "note": "무료 공개 5년물 단일종목 CDS EOD 정산가격. 가격 하락은 신용위험 프리미엄 확대를 의미합니다.",
             "items": items,
         }
+
+    try:
+        import signal_track
+        payload["signal"] = signal_track.build(base)
+    except Exception as e:                  # 검증 탭이 비어도 대시보드는 나가야 한다
+        log(f"⚠ 신호 검증 산출 실패(건너뜀): {type(e).__name__} {e}")
+    try:
+        import radar_alert
+        radar_alert.check(base, known_date)
+    except Exception as e:
+        log(f"⚠ 레이더 알림 실패(건너뜀): {type(e).__name__} {e}")
 
     _dump = lambda path, obj: path.write_text(
         json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")

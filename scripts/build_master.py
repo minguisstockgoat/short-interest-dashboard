@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 
 import pandas as pd
 import requests
@@ -23,15 +24,70 @@ UNIVERSE_CSV = DATA / "universe.csv"
 NAME_EXCLUDE = ("스팩", "기업인수목적")
 
 
+# 마지막으로 성공한 종목기본정보. KRX OPEN API 가 잠깐 깨져도(200 에 빈 본문/HTML,
+# 타임아웃) 파이프라인 전체가 멈추지 않도록 이걸로 대신한다 — 2026-12-24 20:10 에
+# 바로 그 일로 저녁 갱신이 통째로 중단됐다. 종목 구분·상장일은 하루 사이에 거의
+# 안 바뀌므로 직전 값으로 돌려도 대시보드 품질 손실은 신규상장 1~2종목 정도다.
+INFO_CACHE = DATA / "isu_base_info_cache.csv"
+RETRY_WAITS = (5, 15, 30, 60, 120)        # 합계 약 4분
+
+
+def _fetch_market(path: str, bas_dd: str, key: str) -> list[dict]:
+    last = ""
+    for attempt, wait in enumerate((0, *RETRY_WAITS)):
+        if wait:
+            log(f"    재시도 {attempt}/{len(RETRY_WAITS)} — {wait}초 대기 ({last})")
+            time.sleep(wait)
+        try:
+            r = requests.get(f"{BASE}/{path}", params={"basDd": bas_dd},
+                             headers={"AUTH_KEY": key}, timeout=90)
+        except requests.RequestException as e:
+            last = f"{type(e).__name__}"
+            continue
+        if r.status_code != 200:
+            last = f"HTTP {r.status_code}"
+            continue
+        try:
+            rows = r.json().get("OutBlock_1") or []
+        except ValueError:
+            last = f"JSON 아님: {r.text[:80]!r}"
+            continue
+        if not rows:
+            last = "빈 응답"
+            continue
+        return rows
+    raise RuntimeError(f"{path} {bas_dd} 재시도 초과 ({last})")
+
+
+def _from_cache(reason: str) -> pd.DataFrame:
+    if not INFO_CACHE.exists():
+        raise SystemExit(f"종목기본정보 수집 실패, 대체할 캐시도 없음: {reason}")
+    log(f"  ! 종목기본정보 수집 실패 → 직전 캐시로 대체: {reason}")
+    try:
+        import notify
+        notify.send("⚠ 공매도 대시보드: KRX 종목기본정보 API 가 응답하지 않아 "
+                    "직전 캐시로 대신 갱신했습니다(신규상장 종목만 누락 가능).\n"
+                    f"{reason}", dedupe="isu-info-cache", cooldown_h=20)
+    except Exception:
+        pass
+    return pd.read_csv(INFO_CACHE, dtype=str)
+
+
 def fetch_info(bas_dd: str) -> pd.DataFrame:
     key = os.environ["KRX_API_KEY"]
     frames = []
     for mkt, path in INFO.items():
-        r = requests.get(f"{BASE}/{path}", params={"basDd": bas_dd},
-                         headers={"AUTH_KEY": key}, timeout=90)
-        rows = r.json().get("OutBlock_1") or []
+        try:
+            rows = _fetch_market(path, bas_dd, key)
+        except RuntimeError as e:
+            return _from_cache(str(e))
         log(f"  {mkt} 종목기본정보 {len(rows)}건")
         frames.append(pd.DataFrame(rows))
+    try:
+        import notify
+        notify.clear("isu-info-cache")
+    except Exception:
+        pass
     df = pd.concat(frames, ignore_index=True)
     df["code"] = df["ISU_SRT_CD"].astype(str).str.zfill(6)
     return df[["code", "ISU_ABBRV", "MKT_TP_NM", "SECUGRP_NM", "SECT_TP_NM",
@@ -53,6 +109,8 @@ def main() -> None:
     a = ap.parse_args()
 
     info = fetch_info(a.date)
+    info["code"] = info["code"].astype(str).str.zfill(6)
+    info.to_csv(INFO_CACHE, index=False, encoding="utf-8-sig")
     master = pd.read_csv(MASTER_CSV, dtype={"code": str})
     master["code"] = master["code"].astype(str).str.zfill(6)
     # 이 스크립트가 붙였던 열이 master.csv에 이미 남아 있으면 merge가 _x/_y로 갈라진다.

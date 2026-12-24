@@ -36,6 +36,10 @@ FLOAT_RE = re.compile(
     r"유동주식수\s*/\s*비율\s*\(보통주\)\s*([\d,]+)\s*/\s*([\d.]+)")
 # 상장주식수(보통주) 백업용
 LIST_RE = re.compile(r"상장주식수\s*\(보통주\)\s*([\d,]+)")
+# 상단 분류 배지: <span class="stxt">코스피 제약</span> <span class="stxt stxt2">WI26 건강관리</span>
+# 바이오 섹션 분류용. 텍스트로 풀기 전 원문 HTML 에서 뽑는다.
+KRX_IND_RE = re.compile(r'class="stxt">\s*(?:코스피|코스닥|코넥스)\s+([^<]+?)\s*<')
+WICS_RE = re.compile(r'class="stxt stxt2">\s*WI26\s+([^<]+?)\s*<')
 
 _lock = threading.Lock()
 _progress = {"done": 0, "ok": 0}
@@ -52,6 +56,12 @@ def _text(html: str) -> str:
     return re.sub(r"\n\s*\n+", "\n", txt)
 
 
+def _unent(s: str) -> str:
+    """&#183; 같은 숫자 엔티티까지 풀어준다 (전기&#183;전자 → 전기·전자)."""
+    import html as _h
+    return _h.unescape(s).strip()
+
+
 def fetch_one(code: str, retries: int = 3) -> dict | None:
     url = f"{BASE}/CompanyInfo/Snapshot?cmp_cd={code}"
     for attempt in range(retries):
@@ -60,6 +70,9 @@ def fetch_one(code: str, retries: int = 3) -> dict | None:
             with urllib.request.urlopen(req, timeout=30) as r:
                 html = r.read().decode("utf-8", errors="replace")
             txt = _text(html)
+            km, wm = KRX_IND_RE.search(html), WICS_RE.search(html)
+            krx_ind = _unent(km.group(1)) if km else None
+            wics = _unent(wm.group(1)) if wm else None
             m = FLOAT_RE.search(txt)
             if not m:
                 # 줄바꿈이 끼는 레이아웃 대비: 라벨 이후 200자 내 "숫자/숫자" 패턴 탐색
@@ -76,6 +89,7 @@ def fetch_one(code: str, retries: int = 3) -> dict | None:
             listed = int(lm.group(1).replace(",", "")) if lm else None
             return {"code": code, "float_shares": shares, "float_ratio": ratio,
                     "fnguide_list_shares": listed,
+                    "krx_ind": krx_ind, "wics": wics,
                     "fetched_at": dt.date.today().strftime("%Y%m%d")}
         except Exception:
             if attempt < retries - 1:
@@ -115,7 +129,9 @@ def main() -> None:
         cutoff = (dt.date.today() - dt.timedelta(days=a.max_age_days)).strftime("%Y%m%d")
         for rec in old.to_dict("records"):
             rec["code"] = str(rec["code"]).zfill(6)
-            if str(rec.get("fetched_at", "")) >= cutoff:
+            # 섹터 열이 생기기 전(2026-12-24 이전)에 받은 캐시는 한 번 다시 받는다.
+            has_sector = isinstance(rec.get("wics"), str) and rec["wics"]
+            if str(rec.get("fetched_at", "")) >= cutoff and has_sector:
                 cached[rec["code"]] = rec
 
     todo = [c for c in codes if c not in cached]
